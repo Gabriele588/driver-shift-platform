@@ -87,7 +87,11 @@ const els = {
   userPassword: document.querySelector("#userPassword"),
   userRole: document.querySelector("#userRole"),
   constraintForm: document.querySelector("#constraintForm"),
+  constraintDateMode: document.querySelector("#constraintDateMode"),
   constraintDate: document.querySelector("#constraintDate"),
+  constraintEndWrap: document.querySelector("#constraintEndWrap"),
+  constraintEndDate: document.querySelector("#constraintEndDate"),
+  constraintStartLabel: document.querySelector("#constraintStartLabel"),
   constraintDriver: document.querySelector("#constraintDriver"),
   constraintType: document.querySelector("#constraintType"),
   confirmDateInput: document.querySelector("#confirmDateInput"),
@@ -570,6 +574,13 @@ function bindEvents() {
   els.modifyDayForm?.addEventListener("submit", applyTargetedDayChange);
   els.actualRoutesForm?.addEventListener("submit", saveActualRoutes);
   els.constraintForm.addEventListener("submit", addConstraint);
+  els.constraintDateMode?.addEventListener("change", () => {
+    const range = els.constraintDateMode.value === "range";
+    els.constraintEndWrap.hidden = !range;
+    els.constraintEndDate.required = range;
+    els.constraintStartLabel.textContent = range ? "Data iniziale" : "Data";
+    if (range && !els.constraintEndDate.value) els.constraintEndDate.value = els.constraintDate.value;
+  });
   els.userForm?.addEventListener("submit", saveUser);
 
   els.forecastFile.addEventListener("change", (event) => importDataFile(event, importForecast));
@@ -769,7 +780,7 @@ function renderWeeklyMetricCell(driver, column) {
 function weeklyDriverMetrics(driver, dates) {
   const weeklyX = dates.filter((date) => WORK_SYMBOLS.has(getCell(driver.id, date))).length;
   const saturationDays = dates.filter((date) => SATURATION_SYMBOLS.has(getCell(driver.id, date))).length;
-  const contractDays = dates.filter((date) => driver.contractDays.includes(dayIndex(date))).length;
+  const contractDays = dates.filter((date) => driver.contractDays.includes(dayIndex(date)) && isDriverAvailableOnDate(driver, date)).length;
   const deltaDays = saturationDays - contractDays;
   const saturation = contractDays ? Math.round((saturationDays / contractDays) * 100) : 0;
   const outsideContract = dates.filter((date) => WORK_SYMBOLS.has(getCell(driver.id, date)) && !driver.contractDays.includes(dayIndex(date))).length;
@@ -1183,7 +1194,7 @@ function dashboardMetricsForDates(dates, drivers) {
   let contractDays = 0;
   let saturationDays = 0;
   drivers.forEach((driver) => {
-    contractDays += dates.filter((date) => driver.contractDays.includes(dayIndex(date))).length;
+    contractDays += dates.filter((date) => driver.contractDays.includes(dayIndex(date)) && isDriverAvailableOnDate(driver, date)).length;
     const driverSaturationDays = dates.filter((date) => SATURATION_SYMBOLS.has(getCell(driver.id, date))).length;
     saturationDays += driverSaturationDays;
     dates.forEach((date) => {
@@ -1196,7 +1207,7 @@ function dashboardMetricsForDates(dates, drivers) {
   const diff = need - counters.X;
   const extra = drivers.reduce((sum, driver) => {
     const assigned = dates.filter((date) => SATURATION_SYMBOLS.has(getCell(driver.id, date))).length;
-    const expected = dates.filter((date) => driver.contractDays.includes(dayIndex(date))).length;
+    const expected = dates.filter((date) => driver.contractDays.includes(dayIndex(date)) && isDriverAvailableOnDate(driver, date)).length;
     return sum + Math.max(0, assigned - expected);
   }, 0);
   const saturationPercent = percent(saturationDays, contractDays);
@@ -1330,6 +1341,7 @@ function runPlanning(mode) {
   weekBuckets(dates).forEach((week) => {
     planWeek(nextPlan, drivers, week, mode);
     rebalanceWeek(nextPlan, drivers, week);
+    if (mode === "contract") rebalanceSixthDays(nextPlan, drivers, week);
   });
 
   drivers.forEach((driver) => {
@@ -1424,7 +1436,14 @@ function assignedCount(plan, drivers, date) {
 }
 
 function bestCandidateForDate(plan, drivers, date, weekDatesList, pass, mode) {
-  const candidates = drivers.filter((driver) => canAssignForPass(plan, driver, date, weekDatesList, pass, mode));
+  let candidates = drivers.filter((driver) => canAssignForPass(plan, driver, date, weekDatesList, pass, mode));
+  if (mode === "contract" && candidates.some((driver) => weeklyMetricsFromPlan(plan, driver, weekDatesList).workDays >= 5)) {
+    const availableBelowFive = drivers.some((driver) =>
+      weeklyMetricsFromPlan(plan, driver, weekDatesList).workDays < 5 &&
+      canAssignForPass(plan, driver, date, weekDatesList,
+        driver.contractDays.includes(dayIndex(date)) ? "contract" : "outside", mode));
+    if (availableBelowFive) candidates = candidates.filter((driver) => weeklyMetricsFromPlan(plan, driver, weekDatesList).workDays < 5);
+  }
   if (!candidates.length) return null;
   return candidates.sort((a, b) => candidateScore(plan, a, date, weekDatesList, pass, mode) - candidateScore(plan, b, date, weekDatesList, pass, mode))[0];
 }
@@ -1464,7 +1483,7 @@ function candidateScore(plan, driver, date, weekDatesList, pass, mode) {
 function weeklyMetricsFromPlan(plan, driver, dates) {
   const workDays = dates.filter((date) => WORK_SYMBOLS.has(getCellFromPlan(plan, driver.id, date))).length;
   const saturationDays = dates.filter((date) => SATURATION_SYMBOLS.has(getCellFromPlan(plan, driver.id, date))).length;
-  const contractDays = dates.filter((date) => driver.contractDays.includes(dayIndex(date))).length;
+  const contractDays = dates.filter((date) => driver.contractDays.includes(dayIndex(date)) && isDriverAvailableOnDate(driver, date)).length;
   const outsideContract = dates.filter((date) => WORK_SYMBOLS.has(getCellFromPlan(plan, driver.id, date)) && !driver.contractDays.includes(dayIndex(date))).length;
   return { workDays, saturationDays, contractDays, outsideContract };
 }
@@ -1500,6 +1519,27 @@ function rebalanceWeek(plan, drivers, weekDatesList) {
   }
 }
 
+function rebalanceSixthDays(plan, drivers, weekDatesList) {
+  for (const overDriver of drivers.filter((driver) => weeklyMetricsFromPlan(plan, driver, weekDatesList).workDays > 5)) {
+    const movableDates = weekDatesList
+      .filter((date) => !state.confirmedDates.includes(date) && getCellFromPlan(plan, overDriver.id, date) === "X" &&
+        !(overDriver.duration === "TD" && overDriver.contractDays.includes(dayIndex(date))))
+      .sort((a, b) => Number(overDriver.contractDays.includes(dayIndex(a))) - Number(overDriver.contractDays.includes(dayIndex(b))));
+    for (const date of movableDates) {
+      const replacement = drivers
+        .filter((driver) => driver.id !== overDriver.id && weeklyMetricsFromPlan(plan, driver, weekDatesList).workDays < 5 &&
+          canAssignForPass(plan, driver, date, weekDatesList,
+            driver.contractDays.includes(dayIndex(date)) ? "contract" : "outside", "contract"))
+        .sort((a, b) => weeklyMetricsFromPlan(plan, a, weekDatesList).workDays - weeklyMetricsFromPlan(plan, b, weekDatesList).workDays ||
+          candidateScore(plan, a, date, weekDatesList, "outside", "contract") - candidateScore(plan, b, date, weekDatesList, "outside", "contract"))[0];
+      if (!replacement) continue;
+      setCellInPlan(plan, overDriver.id, date, "");
+      setCellInPlan(plan, replacement.id, date, "X");
+      break;
+    }
+  }
+}
+
 function weeklyDeficit(plan, driver, dates) {
   const metrics = weeklyMetricsFromPlan(plan, driver, dates);
   return metrics.contractDays - metrics.saturationDays;
@@ -1515,7 +1555,7 @@ function applyAbsences(plan, drivers, dates) {
   state.absences.forEach((absence) => {
     const driver = drivers.find((item) => (absence.matricola && normalizeMatricola(item.matricola) === normalizeMatricola(absence.matricola)) || item.id === absence.driverId);
     if (!driver || !dates.includes(absence.date)) return;
-    if (!driver.contractDays.includes(dayIndex(absence.date))) return;
+    if (!isDriverAvailableOnDate(driver, absence.date) || !driver.contractDays.includes(dayIndex(absence.date))) return;
     setCellInPlan(plan, driver.id, absence.date, absence.type);
   });
 }
@@ -1570,14 +1610,15 @@ function assignContractHole(plan, driver, dates) {
   const weekStarts = Array.from(new Set(dates.map((date) => toISO(startOfWeek(new Date(`${date}T12:00:00`))))));
   weekStarts.forEach((start) => {
     const week = weekDates(start).filter((date) => dates.includes(date));
-    const targetDays = week.filter((date) => driver.contractDays.includes(dayIndex(date))).length;
+    const contractDates = week.filter((date) => driver.contractDays.includes(dayIndex(date)) && isDriverAvailableOnDate(driver, date));
+    const targetDays = contractDates.length;
+    if (!targetDays) return;
     const saturated = week.filter((date) => SATURATION_SYMBOLS.has(getCellFromPlan(plan, driver.id, date))).length;
     if (saturated >= targetDays) return;
-    const candidate = week
-      .filter((date) => driver.contractDays.includes(dayIndex(date)))
-      .reverse()
-      .find((date) => getCellFromPlan(plan, driver.id, date) === "R");
-    if (candidate) setCellInPlan(plan, driver.id, candidate, "B");
+    const lastContractDate = contractDates[contractDates.length - 1];
+    if (!state.confirmedDates.includes(lastContractDate) && getCellFromPlan(plan, driver.id, lastContractDate) === "R") {
+      setCellInPlan(plan, driver.id, lastContractDate, "B");
+    }
   });
 }
 
@@ -1585,12 +1626,29 @@ function addConstraint(event) {
   event.preventDefault();
   const driver = driverById(els.constraintDriver.value);
   const date = els.constraintDate.value;
+  const endDate = els.constraintDateMode?.value === "range" ? els.constraintEndDate.value : date;
   const type = els.constraintType.value;
-  if (!driver || !date) return;
-  state.constraints = state.constraints.filter((item) => !(item.driverId === driver.id && item.date === date));
-  state.constraints.push({ id: makeId(), driverId: driver.id, date, type });
-  addLog("Vincolo aggiunto", date, driver.name, "", type);
+  if (!driver || !canAccessStation(driver.station) || !date || !endDate) return;
+  if (endDate < date) return showToast("La data finale deve essere uguale o successiva alla data iniziale");
+  const dates = datesBetween(date, endDate);
+  if (dates.length > 366) return showToast("Seleziona un intervallo di massimo 366 giorni");
+  let added = 0;
+  let skipped = 0;
+  dates.forEach((day) => {
+    if (state.confirmedDates.includes(day) || !isDriverAvailableOnDate(driver, day)) {
+      skipped += 1;
+      return;
+    }
+    const existing = state.constraints.find((item) => item.driverId === driver.id && item.date === day);
+    if (existing?.type === type) return;
+    if (existing) existing.type = type;
+    else state.constraints.push({ id: makeId(), driverId: driver.id, date: day, type });
+    added += 1;
+  });
+  if (!added) return showToast(`Nessun vincolo aggiunto. Date non disponibili o già confermate: ${skipped}`);
+  addLog("Vincoli aggiunti", date, driver.name, "", `${type} dal ${date} al ${endDate}: ${added} salvati, ${skipped} saltati`);
   saveAndRender();
+  showToast(`${added} vincoli salvati${skipped ? `; ${skipped} date non disponibili o confermate` : ""}`);
 }
 
 function cycleCell(driverId, date) {
@@ -2252,7 +2310,10 @@ function pickImportableState(data) {
 }
 
 function filteredDrivers() {
-  return sortedDrivers(state.drivers.filter((driver) => driver.active !== false && driver.station === state.station));
+  const start = state.weekStart || toISO(startOfWeek(new Date()));
+  const end = addDays(start, Math.max(1, Number(state.weeks || 1)) * 7 - 1);
+  return sortedDrivers(state.drivers.filter((driver) => driver.active !== false && driver.station === state.station &&
+    (!driver.startDate || driver.startDate <= end) && (!driver.endDate || driver.endDate >= start)));
 }
 
 function sortedDrivers(drivers) {
@@ -2316,7 +2377,7 @@ function forecastRoutesForStation(date, station) {
 function driverSaturation(driver, dates) {
   const assigned = dates.filter((date) => SATURATION_SYMBOLS.has(getCell(driver.id, date))).length;
   const outOfContract = dates.filter((date) => WORK_SYMBOLS.has(getCell(driver.id, date)) && !driver.contractDays.includes(dayIndex(date))).length;
-  const expectedDays = dates.filter((date) => driver.contractDays.includes(dayIndex(date))).length;
+  const expectedDays = dates.filter((date) => driver.contractDays.includes(dayIndex(date)) && isDriverAvailableOnDate(driver, date)).length;
   return {
     percent: expectedDays ? Math.round((assigned / expectedDays) * 100) : 0,
     extraDays: Math.max(0, assigned - expectedDays),
