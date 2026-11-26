@@ -734,9 +734,10 @@ function renderCalendar() {
         const value = getCell(driver.id, date) || "";
         const display = value === "XL" ? "X" : value === "RL" ? "R" : value;
         const className = value ? `symbol-${value}` : "";
+        const contractRest = value === "R" && driver.contractDays.includes(dayIndex(date)) && isDriverAvailableOnDate(driver, date) ? " contract-rest" : "";
         const confirmed = state.confirmedDates.includes(date) ? " confirmed" : "";
         const title = `${driver.name} - ${date}`;
-        return `<td class="calendar-cell ${className}${confirmed}" data-driver="${escapeHtml(driver.id)}" data-date="${date}" title="${escapeHtml(title)}">${display}</td>`;
+        return `<td class="calendar-cell ${className}${contractRest}${confirmed}" data-driver="${escapeHtml(driver.id)}" data-date="${date}" title="${escapeHtml(title)}">${display}</td>`;
       }
       return renderWeeklyMetricCell(driver, column);
     }).join("");
@@ -1340,7 +1341,7 @@ function runPlanning(mode) {
 
   weekBuckets(dates).forEach((week) => {
     planWeek(nextPlan, drivers, week, mode);
-    rebalanceWeek(nextPlan, drivers, week);
+    rebalanceWeek(nextPlan, drivers, week, mode);
     if (mode === "contract") rebalanceSixthDays(nextPlan, drivers, week);
   });
 
@@ -1488,7 +1489,7 @@ function weeklyMetricsFromPlan(plan, driver, dates) {
   return { workDays, saturationDays, contractDays, outsideContract };
 }
 
-function rebalanceWeek(plan, drivers, weekDatesList) {
+function rebalanceWeek(plan, drivers, weekDatesList, mode = "saturation") {
   let changed = true;
   let guard = 0;
   while (changed && guard < 500) {
@@ -1506,13 +1507,21 @@ function rebalanceWeek(plan, drivers, weekDatesList) {
         .filter((date) => !state.confirmedDates.includes(date) && getCellFromPlan(plan, overDriver.id, date) === "X" && !(overDriver.duration === "TD" && overDriver.contractDays.includes(dayIndex(date))))
         .sort((a, b) => Number(overDriver.contractDays.includes(dayIndex(a))) - Number(overDriver.contractDays.includes(dayIndex(b))));
 
-      for (const date of movableDates) {
-        const replacement = underDrivers.find((driver) => canReceiveBalancedShift(plan, driver, date, weekDatesList));
-        if (!replacement) continue;
-        setCellInPlan(plan, overDriver.id, date, "");
-        setCellInPlan(plan, replacement.id, date, "X");
-        changed = true;
-        break;
+      // Prefer a recipient's contract day; only then use another available day.
+      // This lets an undersaturated driver absorb an extra shift without increasing
+      // the number of extra shifts in the week.
+      for (const recipientContractDay of (mode === "contract" ? [true, false] : [true])) {
+        for (const date of movableDates) {
+          const replacement = underDrivers.find((driver) =>
+            driver.contractDays.includes(dayIndex(date)) === recipientContractDay &&
+            canReceiveBalancedShift(plan, driver, date, weekDatesList, mode));
+          if (!replacement) continue;
+          setCellInPlan(plan, overDriver.id, date, "");
+          setCellInPlan(plan, replacement.id, date, "X");
+          changed = true;
+          break;
+        }
+        if (changed) break;
       }
       if (changed) break;
     }
@@ -1545,10 +1554,14 @@ function weeklyDeficit(plan, driver, dates) {
   return metrics.contractDays - metrics.saturationDays;
 }
 
-function canReceiveBalancedShift(plan, driver, date, weekDatesList) {
+function canReceiveBalancedShift(plan, driver, date, weekDatesList, mode = "saturation") {
   if (weeklyDeficit(plan, driver, weekDatesList) <= 0) return false;
-  if (!driver.contractDays.includes(dayIndex(date))) return false;
-  return canAssign(plan, driver, date, weekDatesList);
+  const inContractDay = driver.contractDays.includes(dayIndex(date));
+  if (mode === "contract") {
+    if (weeklyMetricsFromPlan(plan, driver, weekDatesList).workDays >= 5) return false;
+    return canAssignForPass(plan, driver, date, weekDatesList, inContractDay ? "contract" : "outside", mode);
+  }
+  return inContractDay && canAssign(plan, driver, date, weekDatesList);
 }
 
 function applyAbsences(plan, drivers, dates) {

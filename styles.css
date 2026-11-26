@@ -246,6 +246,7 @@
       .symbol-X { background: var(--x); }
       .symbol-XL { background: var(--x-locked); }
       .symbol-R { background: var(--r); }
+      .calendar-cell.symbol-R.contract-rest { background: #596474; color: #fff; }
       .symbol-RL { background: var(--r-locked); }
       .symbol-F { background: var(--f); color: #5a2f00; }
       .symbol-M { background: var(--m); }
